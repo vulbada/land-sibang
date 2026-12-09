@@ -1,0 +1,122 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    font-family: "Malgun Gothic", "맑은 고딕", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+}
+
+/* TipTap rich-text & table styles */
+.ProseMirror {
+  outline: none;
+  min-height: 520px;
+  line-height: 1.65;
+  color: #1e293b;
+  font-size: 14px;
+}
+.ProseMirror h1 {
+  font-size: 1.45rem;
+  font-weight: 800;
+  color: #0f172a;
+  border-bottom: 2px solid #cbd5e1;
+  padding-bottom: 0.35rem;
+  margin: 0.5rem 0 0.85rem;
+}
+.ProseMirror h2 {
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: #0f172a;
+  margin: 1rem 0 0.5rem;
+}
+.ProseMirror h3 {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: #1e293b;
+  margin: 0.75rem 0 0.35rem;
+}
+.ProseMirror p {
+  margin: 0.35rem 0;
+}
+.ProseMirror table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.75rem 0;
+  table-layout: auto;
+}
+.ProseMirror th,
+.ProseMirror td {
+  border: 1px solid #94a3b8;
+  padding: 6px 8px;
+  vertical-align: top;
+  font-size: 13px;
+}
+.ProseMirror th {
+  background: #e2e8f0;
+  font-weight: 700;
+  text-align: center;
+}
+
+/* A4 Live Print Preview Typography */
+.a4-spec-body h1 {
+  font-size: 16pt;
+  font-weight: 800;
+  color: #0f172a;
+  border-bottom: 2px solid #1e293b;
+  padding-bottom: 6px;
+  margin: 0 0 14px 0;
+}
+.a4-spec-body h2 {
+  font-size: 13pt;
+  font-weight: 700;
+  color: #0f172a;
+  margin: 16px 0 8px 0;
+}
+.a4-spec-body h3 {
+  font-size: 11pt;
+  font-weight: 700;
+  color: #1e293b;
+  margin: 12px 0 6px 0;
+}
+.a4-spec-body p {
+  font-size: 10pt;
+  line-height: 1.62;
+  margin: 0 0 6px 0;
+  text-align: justify;
+}
+.a4-spec-body p.indent-l2 {
+  padding-left: 18px;
+  text-indent: -14px;
+}
+.a4-spec-body p.indent-l3 {
+  padding-left: 34px;
+  text-indent: -14px;
+}
+.a4-spec-body p.indent-l4 {
+  padding-left: 48px;
+  text-indent: -14px;
+}
+.a4-spec-body .spec-note {
+  font-size: 9pt;
+  color: #475569;
+  font-style: italic;
+}
+.a4-spec-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 10px 0 14px 0;
+  font-size: 9pt;
+}
+.a4-spec-body th {
+  background: #e2e8f0;
+  border: 1px solid #334155;
+  padding: 6px 8px;
+  font-weight: 700;
+  text-align: center;
+}
+.a4-spec-body td {
+  border: 1px solid #64748b;
+  padding: 5px 8px;
+  vertical-align: middle;
+}
