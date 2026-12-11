@@ -136,3 +136,38 @@ def test_ai_chat_reads_all_four_linked_folders(tmp_path: Path) -> None:
     assert "KC 안전인증" in ctx
 
     set_db_path(None)
+
+
+def test_api_models_listing_and_auto_model_resolution(tmp_path: Path) -> None:
+    from app.services.ai_client import _resolve_agy_model, list_api_models, resolve_api_model
+
+    set_db_path(tmp_path / "models_test.db")
+    init_db()
+    update_settings({"api_key": "", "auth_mode": "api_key", "model_name": "auto"})
+
+    # Without API key, fallback catalog returns full modern Gemini lineup (3.x, 2.5, 2.0)
+    info = list_api_models(api_key="", force_refresh=True)
+    ids = [m["id"] for m in info["models"]]
+    assert info["source"] == "fallback"
+    assert any(mid.startswith("gemini-3") for mid in ids)
+    assert "gemini-2.5-pro" in ids
+    assert "gemini-2.5-flash" in ids
+    assert "gemini-2.0-flash" in ids
+
+    # Auto selection resolves cleanly for both API key and Antigravity CLI modes
+    resolved_api = resolve_api_model("", "auto")
+    assert resolved_api.startswith("gemini-")
+    assert resolve_api_model("", "gemini-3-pro-preview") == "gemini-3-pro-preview"
+    assert _resolve_agy_model("auto") != "auto"
+    assert _resolve_agy_model("gemini-3-pro-preview") != "gemini-3-pro-preview"
+
+    with TestClient(app) as client:
+        r_caps = client.get("/api/settings/capabilities")
+        assert r_caps.status_code == 200
+        assert len(r_caps.json()["api_models"]) >= 6
+
+        r_models = client.post("/api/settings/api-models", json={"api_key": "", "force_refresh": True})
+        assert r_models.status_code == 200
+        assert len(r_models.json()["models"]) >= 6
+
+    set_db_path(None)

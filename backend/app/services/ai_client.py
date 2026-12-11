@@ -1,8 +1,10 @@
 """AI client supporting Gemini API Key (google-genai SDK) and Google Account CLI login (Antigravity CLI / Gemini CLI)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -18,12 +20,42 @@ from app.database import get_settings
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 _AGY_MODELS_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
+_API_MODELS_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
+
 _DEFAULT_AGY_MODELS: list[dict[str, str]] = [
     {"id": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium · 빠른 작성)"},
     {"id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)"},
     {"id": "gemini-4-neon-medium", "label": "Gemini 4 Neon (Medium · 고품질)"},
     {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High · 최고품질)"},
 ]
+
+_DEFAULT_API_MODELS: list[dict[str, str]] = [
+    {"id": "gemini-3.1-pro-preview", "label": "Gemini 3.1 Pro (Preview)"},
+    {"id": "gemini-3-pro-preview", "label": "Gemini 3 Pro (Preview)"},
+    {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash (Preview)"},
+    {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro (정밀 장문·고품질)"},
+    {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash (속도·품질 균형 권장)"},
+    {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash-Lite (초고속·경량)"},
+    {"id": "gemini-2.0-flash", "label": "Gemini 2.0 Flash"},
+    {"id": "gemini-2.0-flash-lite", "label": "Gemini 2.0 Flash-Lite"},
+]
+
+_EXCLUDED_API_MODEL_KEYWORDS = (
+    "embedding",
+    "imagen",
+    "veo",
+    "aqa",
+    "lyria",
+    "tts",
+    "native-audio",
+    "live-",
+    "-live",
+    "transcribe",
+    "-image",
+    "nano-banana",
+    "robotics",
+    "computer-use",
+)
 
 
 def find_agy_cli() -> str | None:
@@ -194,11 +226,129 @@ def _compose_cli_prompt(prompt: str, system_instruction: str = "", max_chars: in
     return f"{combined[:head_len]}\n\n... (CLI 입력 길이 제한으로 중간 참조 일부 생략) ...\n\n{combined[-tail_len:]}"
 
 
-def _resolve_agy_model(model_name: str) -> str:
-    """Resolve an Antigravity CLI compatible model ID (auto-mapping API-only gemini-2.x names)."""
+def _api_model_sort_key(item: dict[str, str]) -> tuple[int, float, int, int, str]:
+    """Sort Gemini API models: Gemini before Gemma, newest version first, stable before preview/exp."""
+    mid = item["id"].lower()
+    family_rank = 0 if mid.startswith("gemini-") else 1
+    m_ver = re.search(r"gemini-(\d+(?:\.\d+)?)", mid)
+    ver_num = float(m_ver.group(1)) if m_ver else 0.0
+    is_unstable = 1 if any(tag in mid for tag in ("preview", "exp", "latest", "thinking", "-001", "-002")) else 0
+    if "pro" in mid:
+        tier = 0
+    elif "flash-lite" in mid:
+        tier = 2
+    elif "flash" in mid:
+        tier = 1
+    else:
+        tier = 3
+    return (family_rank, -ver_num, is_unstable, tier, mid)
+
+
+def list_api_models(api_key: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
+    """Fetch ALL generative Gemini API models available to the given (or saved) API key."""
+    key = (api_key if api_key is not None else get_settings().get("api_key", "")).strip()
+    if not key:
+        return {
+            "models": list(_DEFAULT_API_MODELS),
+            "source": "fallback",
+            "error": "",
+        }
+
+    cache_key = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    now = time.time()
+    cached = _API_MODELS_CACHE.get(cache_key)
+    if not force_refresh and cached and (now - cached[0]) < 300:
+        return {"models": list(cached[1]), "source": "live", "error": ""}
+
+    try:
+        client = genai.Client(api_key=key)
+        discovered: list[dict[str, str]] = []
+        seen_ids: set[str] = set()
+        for m in client.models.list():
+            raw_name = str(getattr(m, "name", "") or "").strip()
+            mid = raw_name[7:] if raw_name.startswith("models/") else raw_name
+            if not mid or mid in seen_ids:
+                continue
+            low = mid.lower()
+            if not (low.startswith("gemini-") or low.startswith("gemma-")):
+                continue
+            if any(bad in low for bad in _EXCLUDED_API_MODEL_KEYWORDS):
+                continue
+            actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            if actions and not any("generatecontent" in str(a).lower() for a in actions):
+                continue
+            display = str(getattr(m, "display_name", "") or "").strip() or mid
+            desc = str(getattr(m, "description", "") or "").strip()
+            discovered.append({"id": mid, "label": display, "description": desc[:120]})
+            seen_ids.add(mid)
+
+        if discovered:
+            discovered.sort(key=_api_model_sort_key)
+            _API_MODELS_CACHE[cache_key] = (now, discovered)
+            return {"models": discovered, "source": "live", "error": ""}
+    except Exception as exc:
+        return {
+            "models": list(_DEFAULT_API_MODELS),
+            "source": "fallback",
+            "error": str(exc),
+        }
+
+    return {"models": list(_DEFAULT_API_MODELS), "source": "fallback", "error": ""}
+
+
+def resolve_api_model(api_key: str, model_name: str) -> str:
+    """Resolve `auto` (or CLI-only model IDs) to the best available Gemini API model without overriding valid selections."""
     m = (model_name or "").strip()
-    if not m or m.startswith(("gemini-2.", "gemini-1.")):
-        return "gemini-4-carbon-medium"
+    is_cli_only = (
+        m.startswith(("claude-", "gemini-pro-orchestrator"))
+        or m.endswith(("-low", "-medium", "-high", "-xhigh"))
+    )
+    needs_auto = not m or m.lower() == "auto" or is_cli_only
+    if not needs_auto:
+        return m
+
+    info = list_api_models(api_key, force_refresh=False)
+    avail = [item["id"] for item in info["models"]]
+    avail_set = set(avail)
+    if m and not (m.lower() == "auto") and m in avail_set:
+        return m
+    preferred_order = (
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-2.5-flash",
+        "gemini-3-flash-preview",
+        "gemini-2.5-pro",
+        "gemini-3.1-pro-preview",
+        "gemini-3-pro-preview",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+    )
+    for cand in preferred_order:
+        if cand in avail_set:
+            return cand
+    for mid in avail:
+        if mid.startswith("gemini-"):
+            return mid
+    return "gemini-2.5-flash"
+
+
+def _resolve_agy_model(model_name: str) -> str:
+    """Resolve an Antigravity CLI compatible model ID (auto-mapping `auto` or API-only names)."""
+    m = (model_name or "").strip()
+    avail = [item["id"] for item in list_agy_models()]
+    if m and m.lower() != "auto" and m in set(avail):
+        return m
+    if not m or m.lower() == "auto" or not m.endswith(("-low", "-medium", "-high", "-xhigh")):
+        for cand in ("gemini-4-carbon-medium", "gemini-4-neon-medium", "gemini-4-carbon-high"):
+            if cand in avail:
+                return cand
+        return avail[0] if avail else "gemini-4-carbon-medium"
     return m
 
 
@@ -309,7 +459,11 @@ class GeminiClient:
 
         full_prompt = _compose_cli_prompt(prompt, system_instruction, max_chars=48000)
         cmd = [exe, "-o", "stream-json"]
-        if self.model_name and not self.model_name.startswith(("gemini-4-", "claude-")):
+        if (
+            self.model_name
+            and self.model_name.lower() != "auto"
+            and not self.model_name.startswith(("gemini-4-", "claude-"))
+        ):
             cmd.extend(["-m", self.model_name])
         cmd.extend(["-p", "위 입력에 따라 요청된 최종 마크다운 본문만 출력하세요."])
 
@@ -330,9 +484,23 @@ class GeminiClient:
             proc.stdin.close()
 
             yielded_any = False
+            auth_prompt_detected = False
             for raw_line in proc.stdout:
                 line = raw_line.strip()
                 if not line:
+                    continue
+                low_line = line.lower()
+                if any(
+                    marker in low_line
+                    for marker in (
+                        "opening authentication page",
+                        "do you want to continue?",
+                        "please visit the following url",
+                        "please set an auth method",
+                        "waiting for authentication",
+                    )
+                ):
+                    auth_prompt_detected = True
                     continue
                 try:
                     ev = json.loads(line)
@@ -349,15 +517,20 @@ class GeminiClient:
                         yielded_any = True
                         yield txt
                 except json.JSONDecodeError:
-                    yielded_any = True
-                    yield raw_line
+                    # Ignore non-JSON CLI status banners/prompts in stream-json mode
+                    continue
 
             rc = proc.wait(timeout=180)
             stderr_txt = (proc.stderr.read() if proc.stderr else "").strip()
             if "no longer supported for Gemini Code Assist for individuals" in stderr_txt:
                 raise RuntimeError(
                     "개인 구글 계정은 구버전 Gemini CLI 지원이 종료되었습니다. "
-                    "설정 화면에서 '구글 계정 로그인 (Antigravity CLI)' 방식을 선택해 주세요."
+                    "설정 화면에서 '구글 계정 로그인 (Antigravity CLI)' 또는 'Gemini API Key 직접 연결'을 선택해 주세요."
+                )
+            if auth_prompt_detected and not yielded_any:
+                raise RuntimeError(
+                    "Gemini CLI 브라우저 로그인이 완료되지 않았습니다. "
+                    "개인 구글 계정은 왼쪽 '구글 계정 로그인 (Antigravity CLI)'를, AI Studio 키는 'Gemini API Key 직접 연결'을 선택해 주세요."
                 )
             if rc != 0 and not yielded_any:
                 raise RuntimeError(stderr_txt or f"Gemini CLI 실행 실패 (종료코드 {rc})")
@@ -369,12 +542,13 @@ class GeminiClient:
         if self.auth_mode in ("agy_cli", "gemini_cli"):
             return "".join(self.stream_text(prompt, system_instruction=system_instruction, temperature=temperature)).strip()
         client = self._client()
+        target_model = resolve_api_model(self.api_key, self.model_name)
         config = types.GenerateContentConfig(
             system_instruction=system_instruction or None,
             temperature=temperature,
         )
         resp = client.models.generate_content(
-            model=self.model_name,
+            model=target_model,
             contents=prompt,
             config=config,
         )
@@ -389,19 +563,20 @@ class GeminiClient:
             return
 
         client = self._client()
+        target_model = resolve_api_model(self.api_key, self.model_name)
         config = types.GenerateContentConfig(
             system_instruction=system_instruction or None,
             temperature=temperature,
         )
         for chunk in client.models.generate_content_stream(
-            model=self.model_name,
+            model=target_model,
             contents=prompt,
             config=config,
         ):
             if chunk.text:
                 yield chunk.text
 
-    def test_connection(self) -> dict[str, str | bool]:
+    def test_connection(self) -> dict[str, Any]:
         """Verify selected AI auth mode (API key or Google Account CLI) connectivity."""
         if self.auth_mode == "agy_cli":
             exe = find_agy_cli()
@@ -410,25 +585,30 @@ class GeminiClient:
                 return {
                     "ok": False,
                     "model": agy_model,
+                    "resolved_model": agy_model,
                     "message": "Antigravity CLI(agy)가 설치되어 있지 않습니다.",
                 }
             try:
                 out = self.generate_text("Reply with exactly one word: OK")
                 if out:
+                    auto_note = f"자동 선택 → {agy_model}" if self.model_name.lower() == "auto" else f"사용 모델: {agy_model}"
                     return {
                         "ok": True,
-                        "model": agy_model,
-                        "message": f"구글 계정 로그인(Antigravity CLI) 연결 성공! (사용 모델: {agy_model})",
+                        "model": self.model_name,
+                        "resolved_model": agy_model,
+                        "message": f"구글 계정 로그인(Antigravity CLI) 연결 성공! ({auto_note})",
                     }
                 return {
                     "ok": False,
-                    "model": agy_model,
+                    "model": self.model_name,
+                    "resolved_model": agy_model,
                     "message": "Antigravity CLI 응답이 비어 있습니다. 구글 계정 로그인 상태를 확인해 주세요.",
                 }
             except Exception as exc:
                 return {
                     "ok": False,
-                    "model": agy_model,
+                    "model": self.model_name,
+                    "resolved_model": agy_model,
                     "message": f"Antigravity CLI 연결 실패: {exc}",
                 }
 
@@ -442,16 +622,17 @@ class GeminiClient:
                 }
             try:
                 out = self.generate_text("Reply with exactly one word: OK")
-                if out:
+                if out and "OK" in out.upper():
                     return {
                         "ok": True,
                         "model": self.model_name,
+                        "resolved_model": self.model_name,
                         "message": f"Gemini CLI 연결 성공! (모델: {self.model_name})",
                     }
                 return {
                     "ok": False,
                     "model": self.model_name,
-                    "message": "Gemini CLI 응답이 비어 있습니다.",
+                    "message": "Gemini CLI에서 정상 응답을 받지 못했습니다. (개인 계정은 '구글 계정 로그인 (Antigravity CLI)'를 선택해 주세요.)",
                 }
             except Exception as exc:
                 return {
@@ -468,13 +649,30 @@ class GeminiClient:
                 "message": "Gemini API Key가 설정되어 있지 않습니다.",
             }
         try:
+            listed = list_api_models(self.api_key, force_refresh=True)
+            if listed["source"] != "live" and listed["error"]:
+                return {
+                    "ok": False,
+                    "model": self.model_name,
+                    "available_models": listed["models"],
+                    "message": f"Gemini API 연결 실패: {listed['error']}",
+                }
+            resolved = resolve_api_model(self.api_key, self.model_name)
             client = self._client()
-            model_info = client.models.get(model=self.model_name)
-            display = getattr(model_info, "display_name", "") or self.model_name
+            model_info = client.models.get(model=resolved)
+            display = getattr(model_info, "display_name", "") or resolved
+            is_auto = self.model_name.lower() == "auto"
+            detail = (
+                f"자동 선택 → {display} ({resolved}) · 전체 {len(listed['models'])}개 모델 사용 가능"
+                if is_auto
+                else f"{display} ({resolved}) · 전체 {len(listed['models'])}개 모델 사용 가능"
+            )
             return {
                 "ok": True,
                 "model": self.model_name,
-                "message": f"Gemini API 연결 성공! ({display} 모델 사용 가능)",
+                "resolved_model": resolved,
+                "available_models": listed["models"],
+                "message": f"Gemini API 연결 성공! ({detail})",
             }
         except Exception as exc:
             return {
@@ -556,7 +754,7 @@ class GeminiClient:
         parts: list[types.Part | str] = [prompt]
         for img_bytes in images_png:
             parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/png"))
-        vision_model = self.model_name if self.model_name.startswith("gemini-2.") else "gemini-2.5-flash"
+        vision_model = resolve_api_model(self.api_key, self.model_name)
         resp = client.models.generate_content(
             model=vision_model,
             contents=parts,

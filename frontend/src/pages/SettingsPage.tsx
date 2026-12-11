@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { CheckCircle2, Cpu, FolderOpen, HardDrive, KeyRound, Loader2, LogIn, PlugZap, RectangleHorizontal, RectangleVertical, RotateCcw, Save, Terminal } from 'lucide-react'
+import { CheckCircle2, Cpu, FolderOpen, HardDrive, KeyRound, Loader2, LogIn, PlugZap, RectangleHorizontal, RectangleVertical, RefreshCw, RotateCcw, Save, Terminal } from 'lucide-react'
 import { api } from '../api/client'
 import { FolderBrowserModal } from '../components/FolderBrowserModal'
 import { broadcastSync, useAppStore } from '../stores/appStore'
@@ -23,6 +23,10 @@ export function SettingsPage() {
   const [testingKey, setTestingKey] = useState(false)
   const [keyTestResult, setKeyTestResult] = useState<{ ok: boolean; message: string } | null>(null)
   const [caps, setCaps] = useState<any>(null)
+  const [apiModels, setApiModels] = useState<{ id: string; label: string; description?: string }[]>([])
+  const [apiModelsSource, setApiModelsSource] = useState<'live' | 'fallback'>('fallback')
+  const [loadingApiModels, setLoadingApiModels] = useState(false)
+  const [customModelMode, setCustomModelMode] = useState(false)
   const [browserModal, setBrowserModal] = useState<{ open: boolean; target: 'reference' | 'project' | 'style' }>({
     open: false,
     target: 'reference',
@@ -31,7 +35,16 @@ export function SettingsPage() {
   useEffect(() => {
     refreshSettings().catch(() => {})
     refreshStyleTemplate().catch(() => {})
-    api.getCapabilities().then(setCaps).catch(() => {})
+    api
+      .getCapabilities()
+      .then((c) => {
+        setCaps(c)
+        if (c.api_models && c.api_models.length > 0) {
+          setApiModels(c.api_models)
+          setApiModelsSource(c.api_models_source || 'fallback')
+        }
+      })
+      .catch(() => {})
   }, [refreshSettings, refreshStyleTemplate])
 
   useEffect(() => {
@@ -53,20 +66,28 @@ export function SettingsPage() {
   }, [settings])
 
   const handleSwitchAuthMode = async (nextMode: AiAuthMode) => {
-    const nextModel =
-      nextMode === 'agy_cli' && (!modelName || modelName.startsWith('gemini-2.'))
-        ? 'gemini-4-carbon-medium'
-        : nextMode !== 'agy_cli' && (modelName.startsWith('gemini-4-') || modelName.startsWith('claude-'))
-        ? 'gemini-2.5-flash'
-        : modelName
+    const isCliOnlyModel =
+      modelName.endsWith('-low') ||
+      modelName.endsWith('-medium') ||
+      modelName.endsWith('-high') ||
+      modelName.endsWith('-xhigh') ||
+      modelName.startsWith('claude-') ||
+      modelName.startsWith('gemini-pro-orchestrator')
+    let nextModel = modelName
+    if (nextMode === 'agy_cli' && (!modelName || (modelName !== 'auto' && !isCliOnlyModel))) {
+      nextModel = 'auto'
+    } else if (nextMode !== 'agy_cli' && (!modelName || isCliOnlyModel)) {
+      nextModel = 'auto'
+    }
 
     setAuthMode(nextMode)
     setModelName(nextModel)
+    setCustomModelMode(false)
     setKeyTestResult(null)
     try {
       await api.saveSettings({
         auth_mode: nextMode,
-        model_name: nextModel || (nextMode === 'agy_cli' ? 'gemini-4-carbon-medium' : 'gemini-2.5-flash'),
+        model_name: nextModel || 'auto',
       })
       await refreshSettings()
       broadcastSync('settings')
@@ -82,15 +103,39 @@ export function SettingsPage() {
     }
   }
 
-  const handleAgyModelChange = async (nextModel: string) => {
+  const handleModelAutoSave = async (targetMode: AiAuthMode, nextModel: string) => {
     setModelName(nextModel)
     try {
-      await api.saveSettings({ auth_mode: 'agy_cli', model_name: nextModel })
+      await api.saveSettings({ auth_mode: targetMode, model_name: nextModel })
       await refreshSettings()
       broadcastSync('settings')
-      notify(`사용 모델이 '${nextModel}'(으)로 적용되었습니다.`, 'info')
+      const label = nextModel === 'auto' ? '자동 선택' : nextModel
+      notify(`사용 모델이 '${label}'(으)로 적용되었습니다.`, 'info')
     } catch {
       // keep local state; user can still click save
+    }
+  }
+
+  const handleRefreshApiModels = async () => {
+    setLoadingApiModels(true)
+    try {
+      const res = await api.listApiModels({
+        api_key: apiKeyInput.trim() || '__KEEP__',
+        force_refresh: true,
+      })
+      setApiModels(res.models || [])
+      setApiModelsSource(res.source)
+      if (res.source === 'live') {
+        notify(`Google API에서 사용 가능한 전체 모델 ${res.models.length}개를 불러왔습니다.`, 'success')
+      } else if (res.error) {
+        notify(`실시간 모델 조회 실패(기본 목록 표시): ${res.error}`, 'error')
+      } else {
+        notify(`API Key 미입력 상태입니다. 기본 모델 목록(${res.models.length}개)을 표시합니다.`, 'info')
+      }
+    } catch (e: any) {
+      notify(e?.message || '모델 목록 조회 실패', 'error')
+    } finally {
+      setLoadingApiModels(false)
     }
   }
 
@@ -133,7 +178,7 @@ export function SettingsPage() {
   const handleTestGemini = async () => {
     setTestingKey(true)
     setKeyTestResult(null)
-    const effectiveModel = modelName.trim() || (authMode === 'agy_cli' ? 'gemini-4-carbon-medium' : 'gemini-2.5-flash')
+    const effectiveModel = modelName.trim() || 'auto'
     try {
       const res = await api.testGemini({
         auth_mode: authMode,
@@ -141,6 +186,10 @@ export function SettingsPage() {
         model_name: effectiveModel,
       })
       setKeyTestResult({ ok: res.ok, message: res.message })
+      if (res.available_models && res.available_models.length > 0) {
+        setApiModels(res.available_models)
+        setApiModelsSource('live')
+      }
       if (res.ok) {
         await api.saveSettings({
           auth_mode: authMode,
@@ -330,9 +379,10 @@ export function SettingsPage() {
                 <label className="mb-1 block text-xs font-semibold text-slate-600">사용할 모델 선택</label>
                 <select
                   value={modelName}
-                  onChange={(e) => handleAgyModelChange(e.target.value)}
+                  onChange={(e) => handleModelAutoSave('agy_cli', e.target.value)}
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
                 >
+                  <option value="auto">자동 선택 (권장 · 최적 모델 자동 배정)</option>
                   {(caps?.cli_engines?.agy_cli?.models || [
                     { id: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)' },
                     { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
@@ -372,52 +422,109 @@ export function SettingsPage() {
                 Gemini CLI 로그인 열기
               </button>
             </div>
-            <div className="max-w-sm">
-              <label className="mb-1 block text-xs font-semibold text-slate-600">모델명</label>
-              <input
-                list="gemini-models"
+            <div className="max-w-md">
+              <label className="mb-1 block text-xs font-semibold text-slate-600">사용할 모델 선택</label>
+              <select
                 value={modelName}
-                onChange={(e) => setModelName(e.target.value)}
+                onChange={(e) => handleModelAutoSave('gemini_cli', e.target.value)}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
-              />
+              >
+                <option value="auto">자동 선택 (CLI 기본 최적 모델)</option>
+                {apiModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label} ({m.id})
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
         )}
 
         {authMode === 'api_key' && (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            <div className="md:col-span-2">
-              <label className="mb-1 block text-xs font-semibold text-slate-600">
-                Gemini API Key{' '}
-                {settings?.has_api_key && (
-                  <span className="ml-1 text-emerald-700">(현재 설정됨: {settings.api_key_masked})</span>
+          <div className="space-y-3 rounded-xl border border-sky-200 bg-sky-50/35 p-4">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-600">
+                  Gemini API Key{' '}
+                  {settings?.has_api_key && (
+                    <span className="ml-1 text-emerald-700">(현재 설정됨: {settings.api_key_masked})</span>
+                  )}
+                </label>
+                <input
+                  type="password"
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder={settings?.has_api_key ? '변경 시에만 새 API Key 입력' : 'AIza... 입력 (또는 .env GEMINI_API_KEY)'}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-slate-600">
+                    사용할 모델 선택{' '}
+                    <span className="ml-1 rounded-full bg-white px-1.5 py-0.5 text-[10px] font-bold text-sky-700 ring-1 ring-sky-200">
+                      {apiModelsSource === 'live' ? `실시간 조회 · ${apiModels.length}개` : `기본 목록 · ${apiModels.length}개`}
+                    </span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleRefreshApiModels}
+                    disabled={loadingApiModels}
+                    title="입력/저장된 API Key로 Google에서 사용 가능한 전체 모델 목록을 실시간 조회합니다"
+                    className="inline-flex items-center gap-1 rounded-md border border-sky-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-sky-800 hover:bg-sky-50 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loadingApiModels ? 'animate-spin' : ''}`} />
+                    {loadingApiModels ? '조회 중...' : '전체 모델 불러오기'}
+                  </button>
+                </div>
+                {!customModelMode ? (
+                  <select
+                    value={
+                      modelName === 'auto' || apiModels.some((m) => m.id === modelName)
+                        ? modelName
+                        : '__custom__'
+                    }
+                    onChange={(e) => {
+                      if (e.target.value === '__custom__') {
+                        setCustomModelMode(true)
+                      } else {
+                        handleModelAutoSave('api_key', e.target.value)
+                      }
+                    }}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                  >
+                    <option value="auto">자동 선택 (권장 · 사용 가능 최적 모델 자동 배정)</option>
+                    {apiModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label !== m.id ? `${m.label} (${m.id})` : m.id}
+                      </option>
+                    ))}
+                    <option value="__custom__">직접 모델 ID 입력...</option>
+                  </select>
+                ) : (
+                  <div className="flex gap-1.5">
+                    <input
+                      value={modelName}
+                      onChange={(e) => setModelName(e.target.value)}
+                      placeholder="예: gemini-3.1-pro-preview"
+                      className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setCustomModelMode(false)}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                    >
+                      목록
+                    </button>
+                  </div>
                 )}
-              </label>
-              <input
-                type="password"
-                value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder={settings?.has_api_key ? '변경 시에만 새 API Key 입력' : 'AIza... 입력 (또는 .env GEMINI_API_KEY)'}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
+              </div>
             </div>
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-600">모델명</label>
-              <input
-                list="gemini-models"
-                value={modelName}
-                onChange={(e) => setModelName(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
-            </div>
+            <p className="text-[11px] text-slate-500">
+              ※ API Key 입력 후 <strong>[전체 모델 불러오기]</strong> 또는 <strong>[연결 테스트]</strong>를 누르면 해당 계정에서 호출 가능한 Google Gemini 전체 모델 목록이 실시간으로 채워집니다. <strong>자동 선택</strong>을 고르면 사용 가능한 최적 모델을 자동으로 선택해 실행합니다.
+            </p>
           </div>
         )}
-
-        <datalist id="gemini-models">
-          <option value="gemini-2.5-flash" />
-          <option value="gemini-2.5-pro" />
-          <option value="gemini-2.0-flash" />
-        </datalist>
 
         {keyTestResult && (
           <div

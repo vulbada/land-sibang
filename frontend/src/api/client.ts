@@ -258,9 +258,24 @@ export const api = {
   saveSettings: (payload: Partial<AppSettings>) =>
     req<AppSettings>('/api/settings', { method: 'PUT', body: JSON.stringify(payload) }),
   testGemini: (payload: { auth_mode?: 'api_key' | 'agy_cli' | 'gemini_cli'; api_key?: string; model_name?: string }) =>
-    req<{ ok: boolean; model: string; message: string }>('/api/settings/test-gemini', {
+    req<{
+      ok: boolean
+      model: string
+      resolved_model?: string
+      available_models?: { id: string; label: string; description?: string }[]
+      message: string
+    }>('/api/settings/test-gemini', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  listApiModels: (payload?: { api_key?: string; force_refresh?: boolean }) =>
+    req<{
+      models: { id: string; label: string; description?: string }[]
+      source: 'live' | 'fallback'
+      error: string
+    }>('/api/settings/api-models', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
     }),
   launchCliLogin: (mode: 'agy_cli' | 'gemini_cli' = 'agy_cli') =>
     req<{ ok: boolean; message: string }>('/api/settings/cli-login', {
@@ -288,6 +303,8 @@ export const api = {
           note: string
         }
       }
+      api_models?: { id: string; label: string; description?: string }[]
+      api_models_source?: 'live' | 'fallback'
       fonts: FontFamily[]
       orientations: Orientation[]
       recommended_models: string[]
